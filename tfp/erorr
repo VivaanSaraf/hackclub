@@ -1,0 +1,11 @@
+Traceback (most recent call last):
+  File "/home/hackclub/tfp/violation_detector.py", line 352, in <module>
+    main()
+  File "/home/hackclub/tfp/violation_detector.py", line 249, in main
+    cars_raw = detect_cars(frame)
+               ^^^^^^^^^^^^^^^^^^
+  File "/home/hackclub/tfp/violation_detector.py", line 106, in detect_cars
+    fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, MORPH_KERNEL)
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+cv2.error: OpenCV(4.6.0) ./modules/imgproc/src/morph.dispatch.cpp:1163: error: (-215:Assertion failed) !_src.empty() in function 'morphologyEx'
+

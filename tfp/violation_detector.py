@@ -38,11 +38,23 @@ LANE_DIRECTIONS = {
     "vertical_road_right_lane": "down",
 }
 
-SIGNAL_SIDES = {
-    "LEFT":     ["left_road_top_lane",      "left_road_bottom_lane"],
-    "RIGHT":    ["right_road_top_lane",     "right_road_bottom_lane"],
-    "VERTICAL": ["vertical_road_left_lane", "vertical_road_right_lane"],
+# Only one lane per side approaches the intersection.
+# The opposite-direction lane is outbound and should not trigger red-light checks.
+SIGNAL_APPROACH_LANES = {
+    "LEFT":     "left_road_top_lane",
+    "RIGHT":    "right_road_bottom_lane",
+    "VERTICAL": "vertical_road_right_lane",
 }
+APPROACH_SIDE_BY_LANE = {
+    lane_name: side_name for side_name, lane_name in SIGNAL_APPROACH_LANES.items()
+}
+CENTER_DIVIDER_LINES = {
+    "left_center_divider",
+    "right_center_divider",
+    "vertical_center_divider",
+}
+LANE_ASSIGNMENT_MAX_DISTANCE = 75
+RED_LIGHT_MIN_MOVEMENT = 6
 SIDE_ORDER = ["LEFT", "RIGHT", "VERTICAL"]
 
 # ══════════════════════════════════════════════════════════
@@ -252,29 +264,184 @@ def get_poly_center(polygon):
         return (int(M["m10"] / M["m00"]), int(M["m01"] / M["m00"]))
     return (0, 0)
 
-def side_for_lane(lane_name):
-    for side, lanes in SIGNAL_SIDES.items():
-        if lane_name in lanes:
-            return side
+def get_line_midpoint(polyline):
+    return tuple(np.mean(polyline, axis=0).astype(int))
+
+def point_to_segment_distance(point, start, end):
+    px, py = point
+    sx, sy = start
+    ex, ey = end
+
+    dx = ex - sx
+    dy = ey - sy
+    if dx == 0 and dy == 0:
+        return np.hypot(px - sx, py - sy)
+
+    t = ((px - sx) * dx + (py - sy) * dy) / float(dx * dx + dy * dy)
+    t = min(1.0, max(0.0, t))
+    proj_x = sx + t * dx
+    proj_y = sy + t * dy
+    return np.hypot(px - proj_x, py - proj_y)
+
+def polyline_distance(point, polyline):
+    if len(polyline) < 2:
+        return float("inf")
+
+    best = float("inf")
+    for idx in range(len(polyline) - 1):
+        start = tuple(map(int, polyline[idx]))
+        end   = tuple(map(int, polyline[idx + 1]))
+        best  = min(best, point_to_segment_distance(point, start, end))
+    return best
+
+def find_nearest_lane(point):
+    best_name = None
+    best_dist = float("inf")
+
+    for lane_name in LANE_DIRECTIONS:
+        lane_poly = ZONES.get(lane_name)
+        if lane_poly is None:
+            continue
+
+        lane_dist = polyline_distance(point, lane_poly)
+        if lane_dist < best_dist:
+            best_name = lane_name
+            best_dist = lane_dist
+
+    if best_dist <= LANE_ASSIGNMENT_MAX_DISTANCE:
+        return best_name
     return None
 
+def order_box_points(polygon):
+    pts = np.array(polygon, dtype=np.float32)
+    if len(pts) < 4:
+        return None
+
+    sums  = pts.sum(axis=1)
+    diffs = np.diff(pts, axis=1).reshape(-1)
+
+    top_left     = pts[np.argmin(sums)]
+    bottom_right = pts[np.argmax(sums)]
+    top_right    = pts[np.argmin(diffs)]
+    bottom_left  = pts[np.argmax(diffs)]
+
+    return tuple(tuple(map(int, pt)) for pt in (top_left, top_right, bottom_right, bottom_left))
+
+def build_stop_lines():
+    box = ZONES.get("intersection_box")
+    if box is None or len(box) < 4:
+        return {}
+
+    ordered = order_box_points(box)
+    if ordered is None:
+        return {}
+
+    top_left, top_right, bottom_right, bottom_left = ordered
+    return {
+        "LEFT":     (top_left, bottom_left),
+        "RIGHT":    (top_right, bottom_right),
+        "VERTICAL": (top_left, top_right),
+    }
+
+def orientation(a, b, c):
+    value = ((b[1] - a[1]) * (c[0] - b[0])) - ((b[0] - a[0]) * (c[1] - b[1]))
+    if abs(value) < 1e-6:
+        return 0
+    return 1 if value > 0 else 2
+
+def on_segment(a, b, c):
+    return (
+        min(a[0], c[0]) <= b[0] <= max(a[0], c[0])
+        and min(a[1], c[1]) <= b[1] <= max(a[1], c[1])
+    )
+
+def segments_intersect(p1, p2, q1, q2):
+    o1 = orientation(p1, p2, q1)
+    o2 = orientation(p1, p2, q2)
+    o3 = orientation(q1, q2, p1)
+    o4 = orientation(q1, q2, p2)
+
+    if o1 != o2 and o3 != o4:
+        return True
+    if o1 == 0 and on_segment(p1, q1, p2):
+        return True
+    if o2 == 0 and on_segment(p1, q2, p2):
+        return True
+    if o3 == 0 and on_segment(q1, p1, q2):
+        return True
+    if o4 == 0 and on_segment(q1, p2, q2):
+        return True
+    return False
+
+def motion_vector(car_data):
+    history = car_data.get("history", [])
+    start   = history[0] if history else car_data["prev"]
+    end     = car_data["centroid"]
+    return (end[0] - start[0], end[1] - start[1])
+
+def is_moving_in_expected_direction(car_data, lane_name):
+    if lane_name not in LANE_DIRECTIONS:
+        return False
+
+    vx, vy = motion_vector(car_data)
+    if np.hypot(vx, vy) < RED_LIGHT_MIN_MOVEMENT:
+        return False
+
+    expected = LANE_DIRECTIONS[lane_name]
+    if expected == "right":
+        return vx > 3
+    if expected == "left":
+        return vx < -3
+    if expected == "up":
+        return vy < -3
+    if expected == "down":
+        return vy > 3
+    return False
+
+def side_for_lane(lane_name):
+    return APPROACH_SIDE_BY_LANE.get(lane_name)
+
 def find_car_zone(centroid):
-    """Return the zone name the centroid falls in (skip border)."""
-    for zone_name, poly in ZONES.items():
-        if zone_name == "detection_border":
-            continue
-        if point_in_zone(centroid, poly):
+    """Return the intersection box if inside it, otherwise the nearest lane line."""
+    intersection = ZONES.get("intersection_box")
+    if intersection is not None and len(intersection) >= 3:
+        if point_in_zone(centroid, intersection):
+            return "intersection_box"
+    return find_nearest_lane(centroid)
+
+def infer_signal_lane(car_data):
+    candidate_points = [car_data["centroid"], car_data["prev"]]
+    candidate_points.extend(reversed(car_data.get("history", [])))
+
+    for point in candidate_points:
+        zone_name = find_car_zone(point)
+        if zone_name in APPROACH_SIDE_BY_LANE:
             return zone_name
     return None
+
+def check_red_light_crossing(car_data, stop_lines, lane_name):
+    if lane_name not in APPROACH_SIDE_BY_LANE:
+        return False, None
+
+    if not is_moving_in_expected_direction(car_data, lane_name):
+        return False, APPROACH_SIDE_BY_LANE[lane_name]
+
+    side_name = APPROACH_SIDE_BY_LANE[lane_name]
+    stop_line = stop_lines.get(side_name)
+    if stop_line is None:
+        return False, side_name
+
+    prev = tuple(map(int, car_data["prev"]))
+    curr = tuple(map(int, car_data["centroid"]))
+    if np.hypot(curr[0] - prev[0], curr[1] - prev[1]) < RED_LIGHT_MIN_MOVEMENT:
+        return False, side_name
+
+    return segments_intersect(prev, curr, stop_line[0], stop_line[1]), side_name
 
 
 # ══════════════════════════════════════════════════════════
 #  VIOLATION CHECKS
 # ══════════════════════════════════════════════════════════
-def check_stop_line(zone_name):
-    """True if car is inside the intersection box."""
-    return zone_name == "intersection_box"
-
 def check_wrong_way(car_data, zone_name):
     if zone_name not in LANE_DIRECTIONS:
         return False
@@ -308,33 +475,64 @@ def draw_zones(frame, active_violations, signal_ctrl):
         if name == "detection_border":
             cv2.polylines(frame, [poly], True, (0, 255, 255), 2)
             continue
+
         if name == "intersection_box":
             color = (0, 200, 200)
+            overlay = frame.copy()
+            cv2.fillPoly(overlay, [poly], color)
+            cv2.addWeighted(overlay, 0.12, frame, 0.88, 0, frame)
+            cv2.polylines(frame, [poly], True, color, 2)
+            cx, cy = get_poly_center(poly)
+            cv2.putText(frame, name.replace("_", " "),
+                        (cx - 50, cy), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.32, (255, 255, 255), 1)
+            continue
+
+        if name in CENTER_DIVIDER_LINES:
+            color = (150, 150, 150)
         elif name in active_violations:
             color = (0, 0, 255)
-        else:
-            side  = side_for_lane(name)
+        elif name in APPROACH_SIDE_BY_LANE:
+            side  = APPROACH_SIDE_BY_LANE[name]
             state = signal_ctrl.get_state(side)
             color = SIGNAL_COLORS.get(state, (100, 100, 100))
+        else:
+            color = (100, 170, 220)
 
-        overlay = frame.copy()
-        cv2.fillPoly(overlay, [poly], color)
-        cv2.addWeighted(overlay, 0.15, frame, 0.85, 0, frame)
-        cv2.polylines(frame, [poly], True, color, 2)
+        if len(poly) < 2:
+            continue
 
-        cx, cy = get_poly_center(poly)
+        cv2.polylines(frame, [poly], False, color, 3)
+        cx, cy = get_line_midpoint(poly)
         cv2.putText(frame, name.replace("_", " "),
                     (cx - 50, cy), cv2.FONT_HERSHEY_SIMPLEX,
                     0.32, (255, 255, 255), 1)
+
+def draw_signal_lines(frame, stop_lines, signal_ctrl, active_violation_sides):
+    for side_name, (start, end) in stop_lines.items():
+        if side_name in active_violation_sides:
+            color = (0, 0, 255)
+        else:
+            color = SIGNAL_COLORS.get(signal_ctrl.get_state(side_name), (100, 100, 100))
+
+        cv2.line(frame, start, end, color, 4)
+        mx = (start[0] + end[0]) // 2
+        my = (start[1] + end[1]) // 2
+        cv2.putText(frame, f"{side_name} STOP",
+                    (mx - 45, my - 8), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.42, color, 1)
 
 def draw_cars(frame, tracked, violation_log, frame_count):
     for cid, data in tracked.items():
         x, y, w, h = data["bbox"]
         conf       = data.get("conf", 0)
 
-        recent_viol = any(
-            log["car_id"] == cid and (frame_count - log["frame"]) < 45
-            for log in violation_log
+        recent_viol = next(
+            (
+                log for log in reversed(violation_log)
+                if log["car_id"] == cid and (frame_count - log["frame"]) < 60
+            ),
+            None,
         )
         color = (0, 0, 255) if recent_viol else (255, 140, 0)
 
@@ -342,11 +540,20 @@ def draw_cars(frame, tracked, violation_log, frame_count):
         cv2.rectangle(frame, (x, y), (x + w, y + h), color, 2)
 
         # Label with ID + confidence
-        label = f"Car {cid}  {conf:.0%}"
+        if recent_viol:
+            label = f"Violation  Car {cid}"
+        else:
+            label = f"Car {cid}  {conf:.0%}"
         (lw, lh), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
         cv2.rectangle(frame, (x, y - lh - 6), (x + lw + 4, y), color, -1)
         cv2.putText(frame, label, (x + 2, y - 4),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1)
+
+        trail = data.get("history", []) + [data["centroid"]]
+        if len(trail) >= 2:
+            cv2.polylines(frame,
+                          [np.array(trail, dtype=np.int32)],
+                          False, color, 1)
 
         # Centroid dot
         cx, cy = data["centroid"]
@@ -364,6 +571,10 @@ def draw_cars(frame, tracked, violation_log, frame_count):
             cv2.putText(frame, f"[{zone.replace('_',' ')}]",
                         (x, y + h + 14),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.32, (200, 200, 200), 1)
+        if recent_viol:
+            cv2.putText(frame, recent_viol["type"],
+                        (x, y + h + 28),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.36, (0, 0, 255), 1)
 
 def draw_signal_panel(frame, signal_ctrl):
     px, py = frame.shape[1] - 285, 10
@@ -410,6 +621,7 @@ def main():
     model       = load_model()
     tracker     = CarTracker()
     signal_ctrl = SignalController()
+    stop_lines  = build_stop_lines()
 
     # Build border mask
     if "detection_border" not in ZONES:
@@ -419,6 +631,11 @@ def main():
         test_frame  = read_frame(picam2)
         border_mask = build_border_mask(test_frame.shape, ZONES["detection_border"])
         print("✅ Detection border mask ready")
+
+    if stop_lines:
+        print("✅ Stop lines derived from intersection_box")
+    else:
+        print("⚠️  No valid intersection_box — red-light detection is disabled")
 
     violation_log      = []
     violation_cooldown = {}
@@ -452,8 +669,9 @@ def main():
         tracked    = tracker.update(detections)
 
         # ── Violation checking ───────────────────────────
-        active_violations  = set()
-        violation_messages = []
+        active_violations     = set()
+        active_violation_sides = set()
+        violation_messages    = []
 
         for cid, data in tracked.items():
             centroid    = data["centroid"]
@@ -463,43 +681,46 @@ def main():
             if car_zone is None:
                 continue
 
-            car_side   = side_for_lane(car_zone)
-            side_state = signal_ctrl.get_state(car_side)
-            is_red     = (side_state == "RED")
+            signal_lane = infer_signal_lane(data)
+            car_side    = side_for_lane(signal_lane)
+            side_state  = signal_ctrl.get_state(car_side) if car_side else None
+            is_red      = (side_state == "RED")
 
             violations_this_car = []
 
-            if is_red and check_stop_line(car_zone):
-                violations_this_car.append("STOP LINE")
+            crossed_stop_line = False
+            if is_red and stop_lines and signal_lane is not None:
+                crossed_stop_line, crossed_side = check_red_light_crossing(data, stop_lines, signal_lane)
+                if crossed_stop_line:
+                    violations_this_car.append("RED LIGHT")
+                    active_violations.add(signal_lane)
+                    active_violation_sides.add(crossed_side)
 
             if check_wrong_way(data, car_zone):
                 violations_this_car.append("WRONG WAY")
+                active_violations.add(car_zone)
 
             if violations_this_car and cooldown_ok:
-                active_violations.add(car_zone)
                 for v in violations_this_car:
-                    msg = f"Car {cid}: {v} [{car_zone.replace('_',' ')}]"
+                    zone_name = signal_lane if v == "RED LIGHT" and signal_lane else car_zone
+                    msg = f"Car {cid}: {v} [{zone_name.replace('_',' ')}]"
                     violation_messages.append(msg)
                     print(f"🚨 {msg}")
                     violation_log.append({
                         "type":   v,
                         "car_id": cid,
-                        "zone":   car_zone,
+                        "zone":   zone_name,
                         "side":   car_side,
                         "signal": side_state,
                         "pos":    centroid,
                         "frame":  frame_count,
                         "time":   time.strftime("%H:%M:%S"),
                     })
-                    snap = frame.copy()
-                    cv2.putText(snap, f"VIOLATION: {v}", (10, 60),
-                                cv2.FONT_HERSHEY_SIMPLEX, 1.2, (0, 0, 255), 3)
-                    ts = time.strftime("%H%M%S")
-                    cv2.imwrite(f"violation_{cid}_{v.replace(' ','_')}_{ts}.jpg", snap)
                 violation_cooldown[cid] = frame_count
 
         # ── Draw ────────────────────────────────────────
         draw_zones(frame, active_violations, signal_ctrl)
+        draw_signal_lines(frame, stop_lines, signal_ctrl, active_violation_sides)
         draw_cars(frame, tracked, violation_log, frame_count)
         draw_signal_panel(frame, signal_ctrl)
         draw_violation_messages(frame, violation_messages)
@@ -530,7 +751,6 @@ def main():
         json.dump(violation_log, f, indent=2)
 
     print(f"\n📋 {len(violation_log)} violations logged → violations.json")
-    print("   Snapshots saved as violation_*.jpg")
 
 
 if __name__ == "__main__":

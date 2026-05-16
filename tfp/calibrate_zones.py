@@ -87,7 +87,7 @@ def main():
 
     picam2 = Picamera2()
     picam2.configure(picam2.create_preview_configuration(
-        main={"format": "RGB888", "size": (1280, 960)}
+        main={"format": "RGB888", "size": (1280, 980)}
     ))
     picam2.start()
     print("📷 Camera warming up...")

@@ -1,0 +1,13 @@
+path: .
+train: train/images
+val: valid/images
+
+nc: 1
+names: ['car']
+
+roboflow:
+  workspace: vivaans-workspace-q7h8s
+  project: vivaans-workspace-q7h8s
+  version: dataset
+  license: Private
+  url: https://app.roboflow.com/vivaans-workspace-q7h8s/vivaans-workspace-q7h8s/dataset
